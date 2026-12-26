@@ -18,7 +18,7 @@ __doc__: str = r'''
 
 '''
 
-import warnings, os, copy, time
+import warnings, os, copy, sys, time
 warnings.filterwarnings('ignore')
 from typing import Optional, ClassVar
 
@@ -26,13 +26,13 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from PIL import Image, ImageDraw
-from sklearn.metric import auc
+from sklearn.metrics import auc
 
 import torch, torchvision
 import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import transforms, utils
-from torchvision.models.detection import faster_resnet50_fpn
+from torchvision.models.detection import fasterrcnn_resnet50_fpn
 from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
 
 
@@ -157,7 +157,7 @@ def IOU(dt_box: list| np.ndarray, gt_box: list| np.ndarray) -> float:
 def evaluate_sample(target_pred: dict[str, torch.Tensor], target_true: dict[str, torch.Tensor], 
                                                           iou_threshold: Optional[float] = 0.5) -> list[dict]:
     gt_boxes = target_true['boxes'].numpy()
-    gt_labels = target_true['labels'].numpu()
+    gt_labels = target_true['labels'].numpy()
 
     dt_boxes = target_pred['boxes'].numpy()
     dt_labels = target_pred['labels'].numpy()
@@ -196,27 +196,23 @@ def evaluate_sample(target_pred: dict[str, torch.Tensor], target_true: dict[str,
 
 
 #@: Net Class
-class Net(nn.module):
-    def __init__(self) -> None:
+class Net(nn.Module):
+    def __init__(self, num_classes: int = 2) -> None:
         super(Net, self).__init__()
-
-    
-    def forward(self) -> 'model':
-        num_classes: int = 2
-        model = fasterrcnn_resnet_50_fpn(pretrained= True)
-        count: int = 0
-        for child in model.backbone.children():
-            if count == 0:
-                for param in child.parameters():
-                    param.requires_grad = False
-            count += 1
+        model = fasterrcnn_resnet50_fpn(weights= 'DEFAULT')
+        for param in model.backbone.body.parameters():
+            param.requires_grad = False
         
         for param in model.roi_heads.box_head.fc6.parameters():
             param.requires_grad = False
         
-        in_features = model.roi_heads.box_predictor.cls_score_.in_features
+        in_features = model.roi_heads.box_predictor.cls_score.in_features
         model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
-        return model
+        self.model = model
+
+    
+    def forward(self, images: list[torch.Tensor], targets: Optional[list[dict[str, torch.Tensor]]] = None) -> dict | list[dict]:
+        return self.model(images, targets)
 
 
 
@@ -241,7 +237,7 @@ class Model():
         count: int = 0
         global_loss: float = 0.0
         for images, targets in self.train_loader:
-            images = list(images.to(self.device).float() for image in images)
+            images = list(image.to(self.device).float() for image in images)
             targets = [
                 {key: value.to(self.device) for key, value in t.items()}
                 for t in targets
@@ -249,7 +245,7 @@ class Model():
             dict_loss = self.net(images, targets)
             losses = sum(loss for loss in dict_loss.values())
 
-            self.optimizer.sero_grad()
+            self.optimizer.zero_grad()
             losses.backward()
             self.optimizer.step()
 
@@ -264,7 +260,7 @@ class Model():
 
 
 
-    def evaluate(self) -> tuple[float]:
+    def evaluate(self) -> float:
         results: list = []
         self.net.eval()
         nbr_boxes: int = 0
@@ -277,7 +273,7 @@ class Model():
                     {key: value.cpu().float() for key, value in t.items()}
                     for t in targets_true
                 ]
-                target_preds = [
+                targets_pred = [
                     {key: value.cpu().float() for key, value in t.items()}
                     for t in targets_pred
                 ]
@@ -289,6 +285,9 @@ class Model():
 
                     results = results + evaluate_sample(target_pred, target_true)
         
+        if not results:
+            return 0.0
+
         results = sorted(results, key= lambda k: k['score'], reverse= True)
         
         acc_TP = np.zeros(len(results))
@@ -296,18 +295,15 @@ class Model():
         recall = np.zeros(len(results))
         precision = np.zeros(len(results))
 
-        if results[o]['TP'] == 1:
-            acc_TP[0] = 1
-        else:
-            acc_FP[0] = 1
-        
-        for ii in range(1, range(len(results))):
-            acc_TP[ii] = results[ii]['TP'] + acc_TP[ii - 1]
-            acc_FP[ii] = (1 - results[ii]['TP']) + acc_FP[ii - 1]
+        for ii in range(len(results)):
+            acc_TP[ii] = results[ii]['TP'] + (acc_TP[ii - 1] if ii > 0 else 0)
+            acc_FP[ii] = (1 - results[ii]['TP']) + (acc_FP[ii - 1] if ii > 0 else 0)
 
-            precision = acc_TP[ii] / (acc_TP[ii] + acc_FP[ii])
+            precision[ii] = acc_TP[ii] / (acc_TP[ii] + acc_FP[ii])
             recall[ii] = acc_TP[ii] / nbr_boxes
 
+        recall = np.concatenate(([0.0], recall))
+        precision = np.concatenate(([precision[0]], precision))
         return auc(recall, precision)
 
 
@@ -328,7 +324,7 @@ class Model():
 
 #@: Driver Code
 if __name__.__contains__('__main__'):
-    path: 'dir_path' = 'C:\\Users\\RAHUL\\OneDrive\\Desktop\\PennFudanPed'
+    path: 'dir_path' = sys.argv[1] if len(sys.argv) > 1 else 'PennFudanPed'
 
     dataset: object = PedestrianDataset(path, Compose([ToTensor()]))
     indices = torch.randperm(len(dataset)).tolist()
@@ -346,6 +342,7 @@ if __name__.__contains__('__main__'):
     device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
     model = Net().to(device)
 
+    params = [param for param in model.parameters() if param.requires_grad]
     optimizer = torch.optim.SGD(params, lr=0.005, momentum=0.9, weight_decay=0.0005)
 
     object_detection_model = Model(
