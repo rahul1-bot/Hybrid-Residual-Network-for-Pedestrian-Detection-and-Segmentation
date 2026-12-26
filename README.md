@@ -11,5 +11,12 @@ Pedestrian detection is a vital and important issue which needs to be addressed 
 ## _Dataset_
 https://www.cis.upenn.edu/~jshi/ped_html/
 
+## _How to run_
+Download and unzip the dataset above, then pass its folder:
 
+```bash
+pip install torch torchvision scikit-learn pandas matplotlib pillow
+python pedestrian_code.py path/to/PennFudanPed
+```
 
+The first run also downloads the pretrained Faster R-CNN weights.
